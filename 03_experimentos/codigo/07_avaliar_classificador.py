@@ -42,8 +42,8 @@ from peft import PeftModel
 from ambiente import conferir, descrever_ambiente, versao
 from classificador import (auc_segura, carregar_base, carregar_jsonl, carregar_tokenizer, escolher_amostra,
                            fixar_seed, formar_pares, gravar_linha_csv, gravar_log_notas, impressao_digital,
-                           limiar_melhor_f1, limiar_para_fpr, metricas_classificacao, metricas_pareadas, pontuar,
-                           qual_release, taxas_no_limiar, tokenizar)
+                           limiar_melhor_f1, limiar_para_fpr, metricas_classificacao, metricas_pareadas, nome_calculo,
+                           pontuar, qual_release, taxas_no_limiar, tokenizar)
 
 
 def localizar_rodada(rodada):
@@ -110,7 +110,8 @@ def main():
     ambiente_confere = conferir(gpu)
     tokenizer = carregar_tokenizer(modelo)
     pad_id = tokenizer.pad_token_id
-    print(f"Carregando {modelo} ({'4 bits NF4' if args.variante == 'nf4' else '16 bits'}) + adaptador {pasta_epoca.name}")
+    print(f"Carregando {modelo} ({'4 bits NF4' if args.variante == 'nf4' else '16 bits'}) + adaptador {pasta_epoca.name}  "
+          f"|  contas em {nome_calculo()}")
     base = carregar_base(modelo, args.variante, pad_id)
     modelo_revisao = (getattr(base.config, "_commit_hash", None) or "")[:12]
     if registro.get("modelo_revisao") and modelo_revisao != registro["modelo_revisao"]:
@@ -184,6 +185,7 @@ def main():
         "tempo_total_s": round(tempo_total, 1), "gpu": gpu, "preco_hora_usd": args.preco_hora,
         "custo_teste_usd": round(custo_teste, 4), "custo_total_usd": round(custo_total, 4),
         "motor": "transformers",
+        "calculo": nome_calculo(),  # bf16 (A40) ou fp16 (T4, sem bf16)
         "log_prefixo": nome_aval,
         "depuracao": "sim" if depuracao else "nao",
         "observacoes": args.observacoes,

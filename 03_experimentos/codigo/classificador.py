@@ -12,6 +12,7 @@ VD-S precisa (o limiar que deixa passar no máximo 0,5% de alarmes falsos).
 
 import importlib
 import json
+import os
 import random
 
 import numpy as np
@@ -55,20 +56,43 @@ def carregar_tokenizer(modelo):
     return tokenizer
 
 
+def tipo_calculo():
+    """Tipo das contas em 16 bits: bf16 nas placas que têm (Ampere em diante: A40, RTX 30xx/40xx) e fp16 nas
+    antigas (T4, a placa grátis do Kaggle e do Colab). Na A40 nada muda: continua bf16.
+    Não uso torch.cuda.is_bf16_supported(): ele responde sim também quando o bf16 é só emulado (lento) na T4.
+    FORCAR_FP16=1 no ambiente força fp16 numa placa com bf16: só para testar o caminho da T4 sem uma T4."""
+    if os.environ.get("FORCAR_FP16") == "1":
+        return torch.float16
+    if torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] >= 8:
+        return torch.bfloat16
+    return torch.float16
+
+
+def nome_calculo(tipo=None):
+    """'bf16' ou 'fp16', para a planilha."""
+    return "bf16" if (tipo or tipo_calculo()) == torch.bfloat16 else "fp16"
+
+
 def carregar_base(modelo, precisao, pad_token_id):
     """Modelo base com cabeça de 2 saídas. precisao: 'nf4' (4 bits, como no QLoRA) ou 'bf16'.
+    As contas usam tipo_calculo(): bf16 na A40, fp16 na T4.
     O aviso "Some weights ... were not initialized: ['score.weight']" é esperado: a cabeça nasce
     aleatória no treino e é trocada pela treinada na avaliação."""
-    kwargs = dict(num_labels=2, dtype=torch.bfloat16, device_map="cuda")
+    calculo = tipo_calculo()
+    kwargs = dict(num_labels=2, dtype=calculo, device_map="cuda")
     if precisao == "nf4":
         kwargs["quantization_config"] = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_quant_type="nf4",
             bnb_4bit_use_double_quant=True,
-            bnb_4bit_compute_dtype=torch.bfloat16,
+            bnb_4bit_compute_dtype=calculo,
             llm_int8_skip_modules=["score"],  # a cabeça fica em precisão cheia
         )
-    elif precisao != "bf16":
+    elif precisao == "bf16":
+        if calculo != torch.bfloat16:
+            raise SystemExit("[ERRO] A variante bf16 precisa de uma placa com bf16 (A40, RTX 30xx/40xx). "
+                             "Nesta placa (sem bf16, como a T4) avalie só a variante nf4.")
+    else:
         raise ValueError(f"precisão desconhecida: {precisao}")
     model = AutoModelForSequenceClassification.from_pretrained(modelo, **kwargs)
     # Num lote, as funções curtas são completadas com pad; o modelo usa o pad_token_id para achar
@@ -125,9 +149,10 @@ def pontuar(model, seqs, pad_id, tokens_por_lote, desc="Pontuando"):
     model.eval()
     ordem = sorted(range(len(seqs)), key=lambda i: len(seqs[i]), reverse=True)
     notas = np.zeros(len(seqs), dtype=np.float64)
+    calculo = tipo_calculo()
     for lote in tqdm(dividir_por_tokens(ordem, seqs, tokens_por_lote), desc=desc):
         ids, mascara = montar_lote(seqs, lote, pad_id)
-        with torch.autocast("cuda", dtype=torch.bfloat16):
+        with torch.autocast("cuda", dtype=calculo):
             logits = model(input_ids=ids, attention_mask=mascara).logits.float()
         notas[lote] = (logits[:, 1] - logits[:, 0]).cpu().numpy()
     if estava_treinando:

@@ -28,6 +28,7 @@ Crie o pod sempre igual: **1× A40 48 GB** e **o mesmo template PyTorch**.
 | `08_baseline_tamanho.py` | O baseline burro: só o tamanho da função. Sem GPU, sem modelo. É o piso das tabelas. |
 | `classificador.py` | Peças comuns do 06, 07 e 08 (carregar modelo, notas, VD-S, pareado). Não é para rodar sozinho. |
 | `sessao_verificacao_3b.sh` | A sessão da verificação da implementação no 3B (treino com pares e lr), com o 06 e o 07 em fila. |
+| `kaggle_sessao.py` | A mesma verificação no Kaggle (T4 grátis): retoma de onde parou e para antes das 12 h de cada sessão. |
 
 (Os números nos nomes são só identificadores; a ordem de uso é a da rotina acima.)
 
@@ -328,6 +329,58 @@ cd /workspace/PROJETO-LLM && git add 03_experimentos/resultados 03_experimentos/
 
 Os nomes das rodadas: `etapa3_Qwen2.5-Coder-3B_benpar_s1_...` (A), `..._ben1tam_lr2e-05_s1_...` (B) e
 `..._ben1tam_lr5e-05_s1_...` (C). Desde 21/out/2026, uma lr fora do padrão (2e-4) entra no nome da rodada.
+
+### Verificação do 3B no Kaggle (grátis, placas T4)
+
+Branch `verificacao-3b-kaggle`. Os mesmos três braços, sem pagar o RunPod. O que muda em relação à A40:
+
+- **Contas em fp16.** A T4 não tem bf16. O 06 e o 07 escolhem sozinhos: bf16 na A40 e em placas novas, fp16 na T4,
+  com escalonamento da perda no treino. A coluna `calculo` das planilhas registra qual foi usado.
+- **Treino em várias sessões.** O Kaggle corta a sessão em 12 h e cada braço leva mais que isso numa T4. O 06 agora
+  salva um ponto de retomada (pasta `retomada`) e continua dele com `--retomar`. O `kaggle_sessao.py` cuida disso sozinho.
+- **Comparação.** A regra da verificação compara com o acaso (54,1%), não com a rodada da A40. Por isso a troca de placa
+  não muda a leitura, mas anote nas NOTAS que estes braços rodaram em T4 com fp16.
+
+Preparação (uma vez só):
+
+1. Conta no Kaggle com o telefone verificado (sem isso não há GPU nem internet no notebook).
+2. Um Dataset **privado** com os 6 arquivos `.jsonl` da release original. Eles estão no seu computador em
+   `03_experimentos/dados/artigo_seminarios_2026/release_original/`. No Kaggle: Datasets → New Dataset → envie os 6
+   arquivos. Assim não depende da cota do Google Drive.
+3. Um token do Hugging Face **com escrita**. No notebook: Add-ons → Secrets → crie `HF_TOKEN` e ative-o.
+4. Um notebook com: Settings → Accelerator → **GPU T4 x2**; Internet ligada; Add Input → o Dataset do passo 2.
+5. Esta branch no GitHub (o notebook baixa o código de lá).
+
+Primeira vez: a depuração, que confere o fluxo inteiro, inclusive parar e retomar (~30 min, quase tudo download).
+Rode numa sessão interativa, célula por célula:
+
+```bash
+!git clone -b verificacao-3b-kaggle https://github.com/wesleygatinho/PROJETO-LLM.git /tmp/PROJETO-LLM
+```
+
+```bash
+!cd /tmp/PROJETO-LLM/03_experimentos/codigo && python kaggle_sessao.py --repo_hf wesley2h/etapa3-adaptadores --depuracao
+```
+
+O fim deve ser `DEPURAÇÃO OK`, com a velocidade da T4 e a estimativa de horas por braço.
+
+As sessões de verdade: troque a última linha por
+
+```bash
+!cd /tmp/PROJETO-LLM/03_experimentos/codigo && python kaggle_sessao.py --repo_hf wesley2h/etapa3-adaptadores
+```
+
+e use **Save Version → Save & Run All (Commit)**. Assim a sessão roda sozinha por até 12 h, sem o navegador aberto.
+O roteiro vê no Hugging Face em que ponto cada braço está, roda A e B ao mesmo tempo (um em cada T4), depois C, e para
+antes do limite. Repita a mesma coisa (nova versão do notebook) até a tabela do fim mostrar os três braços como
+`avaliado`. Cada sessão gasta até ~11 h da cota semanal de GPU do Kaggle.
+
+No fim de cada sessão, a saída fica em `/kaggle/working/saida` (aba Output da versão) e uma cópia vai para o Hugging
+Face, em `kaggle_saida/<data>/`. Para trazer ao repositório: acrescente as linhas de `novas_linhas_treinos_etapa3.csv`
+e `novas_linhas_resultados_etapa3.csv` às planilhas de `../resultados/` e copie a pasta `logs/` para `../logs/`.
+
+Sem Kaggle, o mesmo funciona em qualquer máquina: `python 06_treinar_qlora.py ... --parar_apos_horas H` para sozinho
+e `python 06_treinar_qlora.py --retomar ../adapters/NOME` (ou `hf:USUARIO/REPO/NOME`) continua.
 
 ### O baseline do tamanho (rode uma vez, antes de comparar qualquer modelo)
 

@@ -25,6 +25,11 @@ O que este script faz, em ordem:
      (o pod é apagado no fim da sessão; sem isso o adaptador se perde).
   Rede de segurança: a cada --salvar_a_cada_passos passos o adaptador é salvo na pasta "parcial".
   Numa época de 10 horas, é o que sobra se o pod cair (avalie com: 07 ... --epoca parcial).
+  Retomada (desde 04/dez/2026, para o Kaggle, cuja sessão morre em 12 h): a pasta "retomada" guarda o estado
+  COMPLETO do treino (adaptador, cabeça, otimizador, agenda da lr, posição na época e sementes). Ela é salva a
+  cada --retomada_a_cada_min minutos, no fim de cada época e quando --parar_apos_horas manda parar (o script
+  sai com código 3). --retomar continua do ponto salvo, com a mesma receita.
+  Placas sem bf16 (T4): as contas usam fp16 com escalonamento da perda (GradScaler). Na A40 nada muda (bf16).
 
 Uso (primeira rodada = depuração, poucos minutos):
   python 06_treinar_qlora.py --benignas_por_vul 1 --limite_treino 400 --preco_hora 0.50
@@ -35,14 +40,22 @@ Rodada de verdade (exemplo):
 Treino com pares (vulnerável + a sua versão corrigida):
   python 06_treinar_qlora.py --benignas_por_vul par --epocas 3 --seed 1 --preco_hora 0.50
 
+Sessão com tempo contado (Kaggle) e retomada na sessão seguinte:
+  python 06_treinar_qlora.py --benignas_por_vul par --epocas 3 --seed 1 --parar_apos_horas 10 --repo_hf U/R
+  python 06_treinar_qlora.py --retomar hf:U/R/NOME_DA_RODADA --parar_apos_horas 10 --repo_hf U/R
+
 Depois: python 07_avaliar_classificador.py --rodada ../adapters/NOME_DA_RODADA
 """
 
 import argparse
 import bisect
+import hashlib
 import json
 import math
+import os
 import random
+import shutil
+import sys
 import time
 from collections import defaultdict
 from datetime import datetime
@@ -57,7 +70,14 @@ from tqdm import tqdm
 from ambiente import conferir, descrever_ambiente, versao
 from classificador import (CAMADAS_LORA, auc_segura, carregar_base, carregar_jsonl, carregar_tokenizer,
                            dividir_por_tokens, fixar_seed, formar_pares, gravar_linha_csv, impressao_digital,
-                           metricas_pareadas, montar_lote, pontuar, qual_release, tokenizar)
+                           metricas_pareadas, montar_lote, nome_calculo, pontuar, qual_release, tipo_calculo,
+                           tokenizar)
+
+PASTA_RETOMADA = "retomada"
+# Ao retomar, a receita vem da rodada original. Só estes podem mudar, porque não mudam a conta do treino.
+OPERACIONAIS = ("preco_hora", "repo_hf", "parar_apos_horas", "retomada_a_cada_min", "salvar_a_cada_passos",
+                "tokens_por_passo")
+SAIDA_PAROU = 3  # código de saída quando --parar_apos_horas manda parar (o treino continua com --retomar)
 
 
 def montar_treino(itens, benignas_por_vul, seed, limite):
@@ -155,6 +175,42 @@ def enviar_hf(repo, pasta, nome):
               f"O adaptador está só em {pasta}. Envie à mão antes de apagar o pod.\n" + "!" * 72 + "\n")
 
 
+def baixar_rodada(rodada):
+    """Pasta local da rodada a retomar. 'hf:usuario/repositorio/NOME' baixa do Hugging Face e copia para
+    ../adapters/NOME, que é onde o treino continua salvando."""
+    if not rodada.startswith("hf:"):
+        return Path(rodada)
+    usuario, repositorio, nome = rodada[3:].split("/", 2)
+    from huggingface_hub import snapshot_download
+    raiz = snapshot_download(repo_id=f"{usuario}/{repositorio}", allow_patterns=[f"{nome}/*"])
+    destino = Path("../adapters") / nome
+    shutil.copytree(Path(raiz) / nome, destino, dirs_exist_ok=True)
+    return destino
+
+
+def assinatura_treino(seqs, alvos):
+    """Impressão digital do treino montado (rótulos, tamanhos e começo de cada função). Ao retomar, o treino é
+    remontado do zero com a mesma seed; esta conta confere que saiu exatamente o mesmo, na mesma ordem."""
+    h = hashlib.sha256(np.asarray(alvos, dtype=np.int64).tobytes())
+    for s in seqs:
+        h.update(np.int64(len(s)).tobytes())
+        h.update(np.asarray(s[:16], dtype=np.int64).tobytes())
+    return h.hexdigest()[:16]
+
+
+def estado_aleatorio():
+    return {"python": random.getstate(), "numpy": np.random.get_state(), "torch": torch.get_rng_state(),
+            "cuda": torch.cuda.get_rng_state()}
+
+
+def restaurar_aleatorio(e):
+    """Sementes no ponto em que o treino parou (o dropout do LoRA continua a mesma sequência)."""
+    random.setstate(e["python"])
+    np.random.set_state(e["numpy"])
+    torch.set_rng_state(e["torch"])
+    torch.cuda.set_rng_state(e["cuda"])
+
+
 def main():
     ap = argparse.ArgumentParser(description="Etapa 3 — QLoRA + cabeça de classificação (treino).")
     ap.add_argument("--modelo", default="Qwen/Qwen2.5-Coder-3B", help="versão BASE, não Instruct")
@@ -162,9 +218,10 @@ def main():
     ap.add_argument("--validacao", default="../dados/primevul_valid.jsonl")
     ap.add_argument("--validacao_pareada", default="../dados/primevul_valid_paired.jsonl",
                     help="pareado da VALIDAÇÃO: é ele que escolhe a melhor época")
-    ap.add_argument("--benignas_por_vul", required=True,
+    ap.add_argument("--benignas_por_vul", default="",
                     help='"real" (todas as benignas, ~35 por vulnerável), um número k (k benignas por vulnerável) '
-                         'ou "par" (a benigna de cada vulnerável é a sua versão corrigida, do --treino_pareado)')
+                         'ou "par" (a benigna de cada vulnerável é a sua versão corrigida, do --treino_pareado). '
+                         'Obrigatório, menos com --retomar')
     ap.add_argument("--treino_pareado", default="../dados/primevul_train_paired.jsonl",
                     help='treino PAREADO, usado só com --benignas_por_vul par')
     ap.add_argument("--parear_tamanho", action="store_true",
@@ -188,20 +245,45 @@ def main():
     ap.add_argument("--preco_hora", type=float, default=0.0, help="preço por hora do pod em US$")
     ap.add_argument("--repo_hf", default="", help="usuario/repositorio PRIVADO no Hugging Face para guardar o adaptador")
     ap.add_argument("--observacoes", default="", help="texto livre para a planilha")
+    ap.add_argument("--retomar", default="",
+                    help="continua uma rodada interrompida: ../adapters/NOME ou hf:usuario/repositorio/NOME. A receita "
+                         "vem da rodada; só preço, repositório, tempo e memória podem mudar")
+    ap.add_argument("--parar_apos_horas", type=float, default=0.0,
+                    help="para sozinho depois de H horas DESTA sessão, salvando o ponto de retomada, e sai com código 3 "
+                         "(Kaggle: a sessão morre em 12 h; deixe folga para a checagem do fim da época). 0 = não para")
+    ap.add_argument("--retomada_a_cada_min", type=float, default=60.0,
+                    help="salva o ponto de retomada a cada N minutos (se a sessão cair, perde-se no máximo isso); "
+                         "0 = só no fim das épocas e na parada")
     args = ap.parse_args()
+    inicio_sessao = time.time()
 
-    k_valido = args.benignas_por_vul.isdigit() and int(args.benignas_por_vul) > 0
-    if args.benignas_por_vul not in ("real", "par") and not k_valido:
-        raise SystemExit('[ERRO] --benignas_por_vul deve ser "real", "par" ou um número inteiro positivo.')
-    if args.parear_tamanho and args.benignas_por_vul in ("real", "par"):
-        raise SystemExit('[ERRO] --parear_tamanho escolhe k benignas por vulnerável: use um número em --benignas_por_vul.')
+    estado = None
+    if args.retomar:
+        pasta = baixar_rodada(args.retomar)
+        arquivo_estado = pasta / PASTA_RETOMADA / "estado.pt"
+        if not arquivo_estado.exists():
+            raise SystemExit(f"[ERRO] Não achei {arquivo_estado}: essa rodada não tem ponto de retomada.")
+        estado = torch.load(arquivo_estado, map_location="cpu", weights_only=False)
+        receita = dict(estado["args"])
+        receita.update({k: getattr(args, k) for k in OPERACIONAIS})
+        receita["retomar"] = args.retomar
+        args = argparse.Namespace(**receita)
+        nome = estado["nome"]
+        print(f"Retomando {nome}: época {estado['epoca']}, {estado['lotes_feitos']} lotes já feitos nela, "
+              f"passo {estado['passo']}  (sessão {len(estado['registro'].get('sessoes', [])) + 1})")
+    else:
+        k_valido = args.benignas_por_vul.isdigit() and int(args.benignas_por_vul) > 0
+        if args.benignas_por_vul not in ("real", "par") and not k_valido:
+            raise SystemExit('[ERRO] --benignas_por_vul deve ser "real", "par" ou um número inteiro positivo.')
+        if args.parear_tamanho and args.benignas_por_vul in ("real", "par"):
+            raise SystemExit('[ERRO] --parear_tamanho escolhe k benignas por vulnerável: use um número em --benignas_por_vul.')
+        carimbo = datetime.now().strftime("%Y%m%d_%H%M%S")
+        marca_lr = "" if args.lr == 2e-4 else f"_lr{args.lr:g}"  # lr fora do padrão entra no nome (ex.: _lr2e-05)
+        nome = (f"etapa3_{args.modelo.split('/')[-1]}_ben{args.benignas_por_vul}{'tam' if args.parear_tamanho else ''}"
+                f"{marca_lr}_s{args.seed}_{carimbo}" + ("_depuracao" if args.limite_treino > 0 else ""))
+        pasta = Path("../adapters") / nome
     fixar_seed(args.seed)  # antes de carregar o modelo: a cabeça nasce aleatória e depende da seed
     depuracao = args.limite_treino > 0
-    carimbo = datetime.now().strftime("%Y%m%d_%H%M%S")
-    marca_lr = "" if args.lr == 2e-4 else f"_lr{args.lr:g}"  # lr fora do padrão entra no nome (ex.: _lr2e-05)
-    nome = (f"etapa3_{args.modelo.split('/')[-1]}_ben{args.benignas_por_vul}{'tam' if args.parear_tamanho else ''}"
-            f"{marca_lr}_s{args.seed}_{carimbo}" + ("_depuracao" if depuracao else ""))
-    pasta = Path("../adapters") / nome
     pasta.mkdir(parents=True, exist_ok=True)
     pasta_logs = Path("../logs")
     pasta_logs.mkdir(parents=True, exist_ok=True)
@@ -293,6 +375,14 @@ def main():
     agenda = torch.optim.lr_scheduler.LambdaLR(otimizador, lambda p: min(
         (p + 1) / aquecimento, max(0.0, (passos_total - p) / max(1, passos_total - aquecimento))))
     pesos = torch.tensor([1.0, args.peso_vul], device="cuda")
+    # fp16 (T4) precisa escalonar a perda para os gradientes pequenos não virarem zero; com bf16 (A40) o
+    # escalonador fica desligado e cada chamada dele só repassa a conta (o treino é o mesmo de antes).
+    calculo = tipo_calculo()
+    escalonador = torch.amp.GradScaler("cuda", enabled=calculo == torch.float16)
+    assinatura = assinatura_treino(seqs, alvos)
+    sessao = {"inicio": datetime.now().strftime("%Y-%m-%d %H:%M"), "gpu": gpu, "calculo": nome_calculo(calculo),
+              **descrever_ambiente(), "peft": versao("peft"), "bitsandbytes": versao("bitsandbytes")}
+    print(f"Contas em {nome_calculo(calculo)}{' com escalonamento da perda' if escalonador.is_enabled() else ''}")
 
     registro = {
         "nome": nome, "modelo": args.modelo, "modelo_revisao": modelo_revisao, "args": vars(args),
@@ -307,36 +397,106 @@ def main():
         "parametros_treinaveis": n_treinaveis, "ambiente_confere": ambiente_confere,
         "ambiente": {**descrever_ambiente(), "peft": versao("peft"), "bitsandbytes": versao("bitsandbytes"), "gpu": gpu},
         "epocas": [], "melhor_epoca": None, "criterio_melhor_epoca": "pareado da validação (% de pares ordenados, empate = meio acerto)",
+        "calculo": nome_calculo(calculo), "assinatura_treino": assinatura, "sessoes": [sessao], "concluido": False,
     }
 
-    # ---- 4) Treino ----------------------------------------------------------
+    # ---- 3b) Retomada: volta exatamente ao ponto salvo ------------------------
+    passo, epoca_inicio, lotes_feitos = 0, 1, 0
+    tempo_treino, tokens_total, tempo_anterior, passos_nao_finitos = 0.0, 0, 0.0, 0
     arquivo_passos = pasta_logs / f"{nome}_passos.jsonl"
-    inicio_total = time.time()
-    tempo_treino = 0.0
-    tokens_total = 0
-    passo = 0
-    with arquivo_passos.open("w", encoding="utf-8") as flog:
-        for epoca in range(1, args.epocas + 1):
+    if estado:
+        if estado["assinatura_treino"] != assinatura:
+            raise SystemExit("[ERRO] O treino remontado não é o mesmo da rodada original (dados, seed ou tokenizer "
+                             "mudaram). Retomar assim misturaria dois treinos.")
+        if estado["calculo"] != nome_calculo(calculo):
+            raise SystemExit(f"[ERRO] A rodada começou com contas em {estado['calculo']} e esta placa faz "
+                             f"{nome_calculo(calculo)}. Misturar os dois numa rodada não vale: retome numa placa do mesmo tipo.")
+        por_nome = {n: p for n, p in model.named_parameters() if p.requires_grad}
+        if set(por_nome) != set(estado["pesos"]):
+            raise SystemExit("[ERRO] Os parâmetros treináveis não batem com os do ponto de retomada.")
+        with torch.no_grad():
+            for n, p in por_nome.items():
+                p.copy_(estado["pesos"][n].to(device=p.device, dtype=p.dtype))
+        otimizador.load_state_dict(estado["otimizador"])
+        agenda.load_state_dict(estado["agenda"])
+        escalonador.load_state_dict(estado["escalonador"])
+        restaurar_aleatorio(estado["aleatorio"])
+        anterior = estado["registro"]
+        mudou = [f"{k}: {anterior['ambiente'].get(k)} -> {v}" for k, v in
+                 {**descrever_ambiente(), "peft": versao("peft"), "bitsandbytes": versao("bitsandbytes"), "gpu": gpu}.items()
+                 if anterior["ambiente"].get(k) != v]
+        if mudou:
+            print("[ATENÇÃO] O ambiente desta sessão é diferente do da sessão em que a rodada começou: " + "; ".join(mudou))
+        registro = anterior
+        registro["sessoes"].append(sessao)
+        if registro["ambiente_confere"] != ambiente_confere:
+            registro["ambiente_confere"] = "nao"  # sessões em ambientes diferentes: não confere
+        ambiente_confere = registro["ambiente_confere"]
+        passo, epoca_inicio, lotes_feitos = estado["passo"], estado["epoca"], estado["lotes_feitos"]
+        tempo_treino, tokens_total = estado["tempo_treino"], estado["tokens_total"]
+        tempo_anterior, passos_nao_finitos = estado["tempo_total"], estado["passos_nao_finitos"]
+        if (pasta / PASTA_RETOMADA / "passos.jsonl").exists():
+            shutil.copyfile(pasta / PASTA_RETOMADA / "passos.jsonl", arquivo_passos)
+
+    def salvar_retomada(epoca_alvo, feitos, tokens_epoca, soma_perda_epoca, duracao_epoca, flog):
+        """Grava o estado completo: dá para continuar dele em outra sessão (até em outro computador).
+        epoca_alvo/feitos = de onde continuar (no fim de uma época: a seguinte, com 0 lotes feitos)."""
+        pasta_r = pasta / PASTA_RETOMADA
+        pasta_r.mkdir(exist_ok=True)
+        novo = {
+            "versao": 1, "nome": nome, "args": {k: v for k, v in vars(args).items() if k != "retomar"},
+            "assinatura_treino": assinatura, "calculo": nome_calculo(calculo),
+            "passo": passo, "epoca": epoca_alvo, "lotes_feitos": feitos,
+            "tokens_epoca": tokens_epoca, "soma_perda_epoca": soma_perda_epoca, "duracao_epoca": duracao_epoca,
+            "tempo_treino": tempo_treino, "tokens_total": tokens_total,
+            "tempo_total": tempo_anterior + (time.time() - inicio_sessao), "passos_nao_finitos": passos_nao_finitos,
+            "pesos": {n: p.detach().cpu().clone() for n, p in model.named_parameters() if p.requires_grad},
+            "otimizador": otimizador.state_dict(), "agenda": agenda.state_dict(),
+            "escalonador": escalonador.state_dict(), "aleatorio": estado_aleatorio(), "registro": registro,
+        }
+        temporario = pasta_r / "estado.pt.tmp"
+        torch.save(novo, temporario)
+        os.replace(temporario, pasta_r / "estado.pt")  # troca de uma vez: uma queda no meio não estraga o anterior
+        flog.flush()
+        shutil.copyfile(arquivo_passos, pasta_r / "passos.jsonl")
+        (pasta / "rodada.json").write_text(json.dumps(registro, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    # ---- 4) Treino ----------------------------------------------------------
+    ultimo_salvamento = time.time()
+    parou = False
+    with arquivo_passos.open("a" if estado else "w", encoding="utf-8") as flog:
+        for epoca in range(epoca_inicio, args.epocas + 1):
             model.train()
-            t_epoca = time.time()
-            tokens_epoca, soma_perda_epoca, soma_janela, n_janela = 0, 0.0, 0.0, 0
-            barra = tqdm(lotes_de_treino(seqs, args.lote, seed=args.seed * 1000 + epoca),
-                         desc=f"Época {epoca}/{args.epocas}")
-            for k, lote in enumerate(barra, 1):
+            lotes = lotes_de_treino(seqs, args.lote, seed=args.seed * 1000 + epoca)
+            if estado and epoca == epoca_inicio and lotes_feitos:  # retomada no meio da época
+                pular = lotes_feitos
+                tokens_epoca, soma_perda_epoca = estado["tokens_epoca"], estado["soma_perda_epoca"]
+                t_epoca = time.time() - estado["duracao_epoca"]
+            else:
+                pular, tokens_epoca, soma_perda_epoca, t_epoca = 0, 0, 0.0, time.time()
+            soma_janela, n_janela = 0.0, 0
+            barra = tqdm(lotes[pular:], initial=pular, total=len(lotes), desc=f"Época {epoca}/{args.epocas}")
+            for k, lote in enumerate(barra, pular + 1):
                 ordenado = sorted(lote, key=lambda i: len(seqs[i]), reverse=True)
                 perda_lote = 0.0
                 for pedaco in dividir_por_tokens(ordenado, seqs, args.tokens_por_passo):
                     ids, mascara = montar_lote(seqs, pedaco, pad_id)
                     y = torch.from_numpy(alvos[pedaco]).cuda()
-                    with torch.autocast("cuda", dtype=torch.bfloat16):
+                    with torch.autocast("cuda", dtype=calculo):
                         logits = model(input_ids=ids, attention_mask=mascara).logits
                     # soma no pedaço / tamanho do lote inteiro = média do lote, qualquer que seja a divisão
                     perda = F.cross_entropy(logits.float(), y, weight=pesos, reduction="sum") / len(lote)
-                    perda.backward()
+                    escalonador.scale(perda).backward()
                     perda_lote += perda.item()
                     tokens_epoca += int(mascara.sum())
+                if not math.isfinite(perda_lote):
+                    # Em fp16 o escalonador pula o passo sozinho; aqui só se conta, para a planilha.
+                    passos_nao_finitos += 1
+                    perda_lote = 0.0
+                escalonador.unscale_(otimizador)  # o corte do gradiente vale para o gradiente de verdade
                 torch.nn.utils.clip_grad_norm_(treinaveis, 1.0)
-                otimizador.step()
+                escalonador.step(otimizador)
+                escalonador.update()
                 agenda.step()
                 otimizador.zero_grad(set_to_none=True)
                 passo += 1
@@ -353,13 +513,28 @@ def main():
                 soma_perda_epoca += perda_lote
                 soma_janela += perda_lote
                 n_janela += 1
-                if passo % 20 == 0 or k == passos_por_epoca:  # a cada 20 passos e no último da época
+                if passo % 20 == 0 or k == len(lotes):  # a cada 20 passos e no último da época
                     tok_s = tokens_epoca / (time.time() - t_epoca)
                     flog.write(json.dumps({"passo": passo, "epoca": epoca, "perda": round(soma_janela / n_janela, 5),
                                            "lr": agenda.get_last_lr()[0], "tokens_por_s": round(tok_s)}) + "\n")
                     flog.flush()
                     barra.set_postfix(perda=f"{soma_janela / n_janela:.4f}", tok_s=f"{tok_s:.0f}")
                     soma_janela, n_janela = 0.0, 0
+                if k < len(lotes):  # no último lote não: a época termina logo e salva no fim dela
+                    agora = time.time()
+                    if args.parar_apos_horas and agora - inicio_sessao > args.parar_apos_horas * 3600:
+                        salvar_retomada(epoca, k, tokens_epoca, soma_perda_epoca, agora - t_epoca, flog)
+                        barra.close()
+                        parou = True
+                        break
+                    if args.retomada_a_cada_min and agora - ultimo_salvamento > args.retomada_a_cada_min * 60:
+                        salvar_retomada(epoca, k, tokens_epoca, soma_perda_epoca, agora - t_epoca, flog)
+                        ultimo_salvamento = time.time()
+                        barra.write(f"  [retomada] ponto salvo no passo {passo}/{passos_total}")
+                        if args.repo_hf:
+                            enviar_hf(args.repo_hf, pasta, nome)
+            if parou:
+                break
             duracao = time.time() - t_epoca
             tempo_treino += duracao
             tokens_total += tokens_epoca
@@ -397,13 +572,39 @@ def main():
                   f"P-C={100.0 * r_par['P_C'] / max(1, r_par['avaliados']):.1f}%, "
                   f"nota × tamanho nos pares={r_par['corr_tamanho']:+.2f} (só tamanho = +1), empatados={r_par['empatados']}  |  "
                   f"AUC={auc_val:.4f} perda={perda_val:.4f}  |  {duracao / 60:.1f} min, {tokens_epoca / duracao:.0f} tokens/s")
+            salvar_retomada(epoca + 1, 0, 0, 0.0, 0.0, flog)  # a próxima época começa do zero
+            ultimo_salvamento = time.time()
             if args.repo_hf:
                 enviar_hf(args.repo_hf, pasta, nome)
+            if (epoca < args.epocas and args.parar_apos_horas
+                    and time.time() - inicio_sessao > args.parar_apos_horas * 3600):
+                parou = True
+                break
 
-    tempo_total = time.time() - inicio_total
+    if parou:
+        if args.repo_hf:
+            enviar_hf(args.repo_hf, pasta, nome)
+        origem = f"hf:{args.repo_hf}/{nome}" if args.repo_hf else str(pasta)
+        print("\n================ TREINO PAUSADO ================")
+        print(f"Passaram {args.parar_apos_horas} h nesta sessão: o ponto de retomada foi salvo no passo {passo}/{passos_total}.")
+        print(f"Para continuar: python 06_treinar_qlora.py --retomar {origem} --parar_apos_horas {args.parar_apos_horas}"
+              + (f" --repo_hf {args.repo_hf}" if args.repo_hf else "") + f" --preco_hora {args.preco_hora}")
+        if not args.repo_hf:
+            print("[ATENÇÃO] Sem --repo_hf o ponto de retomada está só nesta máquina, em " + str(pasta / PASTA_RETOMADA))
+        sys.exit(SAIDA_PAROU)
+
+    tempo_total = tempo_anterior + (time.time() - inicio_sessao)
     memoria_pico_gb = torch.cuda.max_memory_allocated() / 1e9
     custo_usd = args.preco_hora * tempo_total / 3600.0
+    registro["concluido"] = True
+    registro["passos_nao_finitos"] = passos_nao_finitos
+    (pasta / "rodada.json").write_text(json.dumps(registro, indent=2, ensure_ascii=False), encoding="utf-8")
     (pasta_logs / f"{nome}.json").write_text(json.dumps(registro, indent=2, ensure_ascii=False), encoding="utf-8")
+    if args.repo_hf:
+        enviar_hf(args.repo_hf, pasta, nome)  # leva o "concluido" (o roteiro do Kaggle lê isto)
+    if passos_nao_finitos:
+        print(f"[ATENÇÃO] {passos_nao_finitos} de {passo} passos tiveram perda não finita e foram pulados "
+              f"({'normal em poucos passos com fp16' if escalonador.is_enabled() else 'investigue'}).")
 
     # ---- 5) Planilha --------------------------------------------------------
     melhor = next(e for e in registro["epocas"] if e["epoca"] == registro["melhor_epoca"])
@@ -437,6 +638,8 @@ def main():
         "memoria_modelo_gb": round(memoria_modelo_gb, 2), "memoria_pico_gb": round(memoria_pico_gb, 2),
         "tempo_treino_s": round(tempo_treino, 1), "tempo_total_s": round(tempo_total, 1),
         "gpu": gpu, "preco_hora_usd": args.preco_hora, "custo_total_usd": round(custo_usd, 4),
+        "calculo": registro["calculo"], "sessoes": len(registro["sessoes"]),
+        "passos_nao_finitos": passos_nao_finitos,
         "repo_hf": args.repo_hf,
         "depuracao": "sim" if depuracao else "nao",
         "observacoes": args.observacoes,
