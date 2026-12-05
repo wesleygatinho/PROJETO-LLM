@@ -176,7 +176,8 @@ def imprimir_situacao(situacao, titulo):
 # ----------------------------------------------------------------------------
 def rodar(cmd, gpu, arquivo_log):
     """Roda um script numa placa só, com a saída num arquivo (duas placas ao mesmo tempo embaralhariam a tela)."""
-    env = {**os.environ, "CUDA_VISIBLE_DEVICES": str(gpu), "PYTHONUNBUFFERED": "1", "TQDM_MININTERVAL": "60"}
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": str(gpu), "PYTHONUNBUFFERED": "1", "TQDM_MININTERVAL": "60",
+           "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"}  # menos memória perdida em fragmentos
     with open(arquivo_log, "a", encoding="utf-8") as f:
         f.write(f"\n[{datetime.now():%H:%M}] $ {' '.join(cmd)}\n")
         f.flush()
@@ -204,7 +205,8 @@ def tocar_braco(b, situacao, nome, gpu, a, saida):
         resta = a.horas - horas_passadas() - a.folga_h
         if resta < 0.5:
             return "sem tempo nesta sessão"
-        comum = ["--repo_hf", a.repo_hf, "--preco_hora", str(a.preco_hora), "--parar_apos_horas", f"{resta:.2f}"]
+        comum = ["--repo_hf", a.repo_hf, "--preco_hora", str(a.preco_hora), "--parar_apos_horas", f"{resta:.2f}",
+                 "--tokens_por_passo", str(a.tokens_por_passo)]
         if situacao == "novo":
             cmd = [PY, "06_treinar_qlora.py", *cfg["args"], "--epocas", "3", "--seed", "1", *comum,
                    "--observacoes", cfg["obs"]]
@@ -222,7 +224,7 @@ def tocar_braco(b, situacao, nome, gpu, a, saida):
     rodada = str(ADAPTERS / nome) if (ADAPTERS / nome / "rodada.json").exists() else f"hf:{a.repo_hf}/{nome}"
     print(f"[{datetime.now():%H:%M}] {b} na GPU {gpu}: avaliação no teste. Saída: {log}")
     rc = rodar([PY, "07_avaliar_classificador.py", "--rodada", rodada, "--preco_hora", str(a.preco_hora),
-                "--observacoes", cfg["obs"]], gpu, log)
+                "--tokens_por_lote", str(a.tokens_por_lote), "--observacoes", cfg["obs"]], gpu, log)
     if rc != 0:
         return f"ERRO na avaliação (código {rc}; veja {log.name})"
     (ADAPTERS / nome).mkdir(parents=True, exist_ok=True)
@@ -279,16 +281,19 @@ def depuracao(a, saida):
     print(f"Depuração na GPU 0 (saída em {log}).")
     print("1/3: treino com 200 pares, parando logo depois do 1º passo de propósito...")
     rc = rodar([PY, "06_treinar_qlora.py", "--benignas_por_vul", "par", "--limite_treino", "400", "--epocas", "2",
-                "--seed", "1", "--parar_apos_horas", "0.0001", "--repo_hf", a.repo_hf], 0, log)
+                "--seed", "1", "--parar_apos_horas", "0.0001", "--repo_hf", a.repo_hf,
+                "--tokens_por_passo", str(a.tokens_por_passo)], 0, log)
     nome = rodada_local_mais_nova(prefixo, depuracao=True)
     if rc != SAIDA_PAROU or not nome:
         raise SystemExit(f"[ERRO] A parada por tempo não funcionou (código {rc}). Veja {log}.")
     print(f"2/3: retomando {nome} a partir do Hugging Face até o fim das 2 épocas...")
-    rc = rodar([PY, "06_treinar_qlora.py", "--retomar", f"hf:{a.repo_hf}/{nome}", "--repo_hf", a.repo_hf], 0, log)
+    rc = rodar([PY, "06_treinar_qlora.py", "--retomar", f"hf:{a.repo_hf}/{nome}", "--repo_hf", a.repo_hf,
+                "--tokens_por_passo", str(a.tokens_por_passo)], 0, log)
     if rc != 0:
         raise SystemExit(f"[ERRO] A retomada falhou (código {rc}). Veja {log}.")
     print("3/3: avaliação com 200 funções de cada arquivo...")
-    rc = rodar([PY, "07_avaliar_classificador.py", "--rodada", str(ADAPTERS / nome), "--limite", "200"], 0, log)
+    rc = rodar([PY, "07_avaliar_classificador.py", "--rodada", str(ADAPTERS / nome), "--limite", "200",
+                "--tokens_por_lote", str(a.tokens_por_lote)], 0, log)
     if rc != 0:
         raise SystemExit(f"[ERRO] A avaliação falhou (código {rc}). Veja {log}.")
     reg = json.loads((ADAPTERS / nome / "rodada.json").read_text(encoding="utf-8"))
@@ -357,6 +362,9 @@ def main():
     ap.add_argument("--horas_avaliacao", type=float, default=2.5,
                     help="só começa a avaliação no teste se sobrar pelo menos isto (na T4 ela leva perto de 2 h)")
     ap.add_argument("--preco_hora", type=float, default=0.0, help="Kaggle é grátis: 0")
+    ap.add_argument("--tokens_por_passo", type=int, default=8192,
+                    help="só memória: pedaço do lote no treino (a A40 usava 16384; na T4 de 15 GB isso estourou)")
+    ap.add_argument("--tokens_por_lote", type=int, default=16384, help="só memória: tokens por lote na avaliação")
     ap.add_argument("--depuracao", action="store_true", help="só confere o fluxo (parada, retomada, avaliação)")
     ap.add_argument("--pular_instalacao", action="store_true", help="não reinstala as bibliotecas da trava")
     a = ap.parse_args()
